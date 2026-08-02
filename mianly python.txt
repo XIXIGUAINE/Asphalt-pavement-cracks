@@ -1,0 +1,199 @@
+   环境准备：
+pip install ultralytics torch torchvision
+   数据集：
+按 YOLO 格式组织裂缝数据，并创建 crack.yaml 配置文件：
+path: ../datasets/crack   # 数据集根目录
+train: images/train
+val: images/val
+nc: 1
+names: ['crack']
+   开始训练：
+将上述完整代码保存为 train_crack.py，直接运行：python train_crack.py
+
+#!/usr/bin/env python3
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torchvision.ops import deform_conv2d
+import math
+import tempfile
+import os
+
+# ================== 自定义模块 ==================
+class GSConv(nn.Module):
+    """Ghost Shuffle Convolution (GSConv)"""
+    def __init__(self, c1, c2, k=1, s=1, p=None, g=1, act=True):
+        super().__init__()
+        c_ = c2 // 2
+        # 标准卷积生成一半通道
+        self.cv1 = Conv(c1, c_, k, s, p, g, act)
+        # 深度可分离卷积生成另一半通道
+        self.cv2 = Conv(c_, c_, 5, 1, p, c_, act)
+
+    def forward(self, x):
+        x1 = self.cv1(x)
+        x2 = self.cv2(x1)
+        x = torch.cat((x1, x2), dim=1)  # [B, c2, H, W]
+        # 通道重排 (channel shuffle)
+        b, c, h, w = x.shape
+        x = x.view(b, 2, c // 2, h, w)
+        x = x.transpose(1, 2).contiguous().view(b, c, h, w)
+        return x
+
+
+class DySnakeConv(nn.Module):
+    """
+    动态蛇形卷积 (基于可变形卷积)
+    通过预测偏移量和调制因子，更好地适应细长裂缝形状
+    """
+    def __init__(self, inc, outc, k=3, s=1, p=1):
+        super().__init__()
+        self.k = k
+        self.outc = outc
+        self.stride = s
+        self.padding = p
+
+        # 预测偏移量 (2*k*k 个通道) 和调制因子 (k*k 个通道)
+        self.offset_conv = nn.Conv2d(inc, 2 * k * k, kernel_size=3, padding=1)
+        self.modulator_conv = nn.Conv2d(inc, k * k, kernel_size=3, padding=1)
+
+        # 可变形卷积的权重和偏置
+        self.weight = nn.Parameter(torch.randn(outc, inc, k, k))
+        self.bias = nn.Parameter(torch.zeros(outc))
+        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+
+    def forward(self, x):
+        offset = self.offset_conv(x)
+        modulator = torch.sigmoid(self.modulator_conv(x))  # 调制因子范围 (0,1)
+        return deform_conv2d(
+            x, offset, self.weight, self.bias,
+            stride=self.stride,
+            padding=self.padding,
+            mask=modulator
+        )
+
+
+# 复用 YOLO 的基础 Conv 定义
+from ultralytics.nn.modules import Conv
+
+# ================== WIoU 损失函数替换 ==================
+import ultralytics.utils.metrics as metrics
+from ultralytics.utils.ops import xywh2xyxy
+
+def wiou_bbox_iou(box1, box2, xywh=True, GIoU=False, DIoU=False, CIoU=False, eps=1e-7):
+    """
+    当 CIoU=True 时，返回 Wise IoU (WIoU v1)，否则回退到原始计算。
+    返回伪 IoU 值，使得 loss = 1 - 返回值 即为 WIoU loss。
+    """
+    if not CIoU:
+        return metrics._original_bbox_iou(box1, box2, xywh=xywh, GIoU=GIoU, DIoU=DIoU, CIoU=CIoU, eps=eps)
+
+    # 转换为 (x1, y1, x2, y2)
+    if xywh:
+        box1 = xywh2xyxy(box1)
+        box2 = xywh2xyxy(box2)
+
+    # 计算 IoU
+    inter = (torch.min(box1[:, None, 2:], box2[:, 2:]) -
+             torch.max(box1[:, None, :2], box2[:, :2])).clamp(0).prod(2)
+    union = ((box1[:, None, 2:] - box1[:, None, :2]).prod(2) +
+             (box2[:, 2:] - box2[:, :2]).prod(2) - inter)
+    iou = (inter / (union + eps)).squeeze(-1)  # [N]
+
+    # 最小外接矩形 (M) 的对角线长度平方
+    lt = torch.min(box1[:, :2], box2[:, :2])
+    rb = torch.max(box1[:, 2:], box2[:, 2:])
+    wh = (rb - lt).clamp(min=eps)
+    m_diag2 = wh.pow(2).sum(dim=1)  # M对角线平方
+
+    # 中心点距离平方
+    ctr1 = (box1[:, :2] + box1[:, 2:]) / 2
+    ctr2 = (box2[:, :2] + box2[:, 2:]) / 2
+    dist2 = ((ctr1 - ctr2) ** 2).sum(dim=1)
+
+    # WIoU v1 距离注意力
+    r_w = torch.exp(dist2 / (m_diag2 + eps))  # 梯度不反向传播
+    r_w = r_w.detach()
+
+    # 构造伪 IoU，使 1 - 返回值 = r_w * (1 - iou)
+    iou_wiou = 1 - r_w * (1 - iou)
+    return iou_wiou
+
+# 保存原始函数并替换
+metrics._original_bbox_iou = metrics.bbox_iou
+metrics.bbox_iou = wiou_bbox_iou
+print("✅ WIoU 损失函数已激活")
+
+# ================== 注册自定义模块到 ultralytics ==================
+import ultralytics.nn.modules as ul_modules
+ul_modules.GSConv = GSConv
+ul_modules.DySnakeConv = DySnakeConv
+
+# ================== 模型配置 (yaml) ==================
+YAML_CONTENT = """
+# YOLOv8s for asphalt crack detection
+nc: 1  # 裂缝类别数
+scales:
+  s: [0.33, 0.50, 1024]  # depth, width, max_channels
+
+backbone:
+  # stem
+  - [-1, 1, GSConv, [64, 3, 2]]       # 0-P1/2
+  - [-1, 1, GSConv, [128, 3, 2]]      # 1-P2/4
+  - [-1, 3, C2f, [128, True]]         # 2
+  - [-1, 1, GSConv, [256, 3, 2]]      # 3-P3/8
+  - [-1, 6, C2f, [256, True]]         # 4
+  - [-1, 1, GSConv, [512, 3, 2]]      # 5-P4/16
+  - [-1, 6, C2f, [512, True]]         # 6
+  - [-1, 1, GSConv, [1024, 3, 2]]     # 7-P5/32
+  - [-1, 3, C2f, [1024, True]]        # 8
+  - [-1, 1, SPPF, [1024, 5]]          # 9
+  - [-1, 1, DySnakeConv, [1024]]      # 10  <-- 动态蛇形卷积
+
+head:
+  - [-1, 1, nn.Upsample, [None, 2, 'nearest']]   # 11
+  - [[-1, 6], 1, Concat, [1]]                    # 12 cat P4
+  - [-1, 3, C2f, [512]]                          # 13
+
+  - [-1, 1, nn.Upsample, [None, 2, 'nearest']]   # 14
+  - [[-1, 4], 1, Concat, [1]]                    # 15 cat P3
+  - [-1, 3, C2f, [256]]                          # 16
+
+  - [-1, 1, Conv, [256, 3, 2]]                   # 17
+  - [[-1, 13], 1, Concat, [1]]                   # 18 cat P4
+  - [-1, 3, C2f, [512]]                          # 19
+
+  - [-1, 1, Conv, [512, 3, 2]]                   # 20
+  - [[-1, 10], 1, Concat, [1]]                   # 21 cat DySnakeConv output
+  - [-1, 3, C2f, [1024]]                         # 22
+
+  - [[16, 19, 22], 1, Detect, [nc]]              # 23 Detect
+"""
+
+# ================== 训练脚本 ==================
+if __name__ == "__main__":
+    from ultralytics import YOLO
+
+    # 将 yaml 配置写入临时文件
+    tmp_yaml = tempfile.NamedTemporaryFile(mode='w', suffix='.yaml', delete=False)
+    tmp_yaml.write(YAML_CONTENT)
+    tmp_yaml.close()
+    model = YOLO(tmp_yaml.name)
+
+    # 开始训练 (请根据你的数据集修改 data 参数)
+    results = model.train(
+        data="crack.yaml",       # 你的数据集配置文件（路径、类别等）
+        epochs=100,
+        imgsz=640,
+        batch=16,
+        name="crack_gsconv_dysnake_wiou",
+        device=0 if torch.cuda.is_available() else "cpu",
+        workers=4,
+        lr0=0.01,
+        momentum=0.937,
+        weight_decay=5e-4,
+    )
+
+    # 清理临时文件
+    os.unlink(tmp_yaml.name)
